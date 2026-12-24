@@ -1,0 +1,168 @@
+{
+  "questions": [
+    {
+      "question_id": "q_asyncio_cancel",
+      "topic": "asyncio",
+      "prompt": "In a Python FastAPI + AsyncIO Agent service, suppose a client disconnects mid-SSE stream while an async tool call and a database transaction are in flight. Walk through how CancelledError propagates and how you prevent leaked connections or cascading failures across concurrent callers.",
+      "followup_probes": [
+        "Why can catching `except Exception` miss CancelledError in Python 3.8+, and what breaks if you swallow it?",
+        "If 20 concurrent users share one cold-start resource via Singleflight and user #1 disconnects, how do you stop user #1's cancellation from aborting the other 19?"
+      ],
+      "expected_signals": [
+        "CancelledError inherits from BaseException",
+        "re-raise CancelledError after cleanup",
+        "asyncio.shield or refcounted waiter cancellation",
+        "never hold DB transaction open across slow LLM or external RPC calls",
+        "request.is_disconnected() or cooperative cancellation"
+      ],
+      "red_flags": [
+        "swallowing CancelledError silently",
+        "wrapping LLM calls inside a DB transaction",
+        "ignoring connection rollback/invalidation on cancelled async DB driver"
+      ]
+    },
+    {
+      "question_id": "q_harness_mcp",
+      "topic": "agent_harness",
+      "prompt": "Your platform connects an Agent to 8 internal MCP servers exposing 60+ tools, including both read-only diagnostics and mutating deployment tools. How do you design the Agent Harness to control context token cost, prevent runaway tool loops, and block prompt injection from triggering unsafe writes?",
+      "followup_probes": [
+        "How do you avoid spawning all 8 MCP subprocesses on startup while still letting the model discover available tools?",
+        "If a tool keeps returning 503 or malformed outputs, how does your runtime stop token burn deterministically?"
+      ],
+      "expected_signals": [
+        "lazy loading / meta-tool gateway pattern",
+        "cached tool schemas without spawning processes",
+        "idle TTL process reaping and PID 1 tini in containers",
+        "hard step/timeout/same-error circuit breaker budgets",
+        "pre-tool policy guard and HITL approval gate for mutating tools"
+      ],
+      "red_flags": [
+        "injecting all 60+ schemas into every prompt unconditionally",
+        "relying solely on system prompt text to block dangerous writes",
+        "unbounded while-True ReAct loop"
+      ]
+    },
+    {
+      "question_id": "q_context_rag",
+      "topic": "rag_context",
+      "prompt": "A multi-turn Agent conversation frequently crosses 16k tokens with interleaved tool calls and multi-intent RAG queries. How do you preserve KV Prefix Cache hit rates, prune old turns without triggering HTTP 400 errors, and stop a high-scoring FAQ from crowding out a secondary policy intent?",
+      "followup_probes": [
+        "Why does naive `messages[-10:]` slicing break tool-calling APIs?",
+        "How do you fuse multiple sub-query retrieval lists without paying for a GPU Cross-Encoder?"
+      ],
+      "expected_signals": [
+        "keep static system prompt and tool definitions byte-immutable at messages[0]",
+        "atomic grouping of assistant(tool_calls) plus trailing tool outputs",
+        "per-subquery local pruning + Reciprocal Rank Fusion (RRF)",
+        "deduplication and dynamic tail placement"
+      ],
+      "red_flags": [
+        "putting current timestamp or dynamic user profile inside messages[0]",
+        "splitting assistant tool_calls from tool responses during truncation"
+      ]
+    },
+    {
+      "question_id": "q_observability_eval",
+      "topic": "observability_eval",
+      "prompt": "You inherit a live Agent backend with frequent timeouts, occasional hallucinations, and zero automated tests. What is your pragmatic first-two-weeks engineering plan to stabilize production and build a trustworthy evaluation harness?",
+      "followup_probes": [
+        "Why is using the same LLM to both generate answers and grade itself unreliable without deterministic checks?",
+        "Which exact metrics do you log per step to isolate LLM latency vs tool latency vs retrieval failure?"
+      ],
+      "expected_signals": [
+        "add hard timeouts, step caps, and trace IDs first before heavy infra",
+        "capture 30-50 real failure snapshots into a deterministic offline replay suite",
+        "separate judge context + deterministic assertions/unit tests over pure LLM-as-a-Judge",
+        "track step latency, token usage, terminal status, and failure taxonomy"
+      ],
+      "red_flags": [
+        "proposing a 2-month platform rewrite before adding basic timeouts and tracing",
+        "blindly trusting uncalibrated LLM-as-a-Judge scores"
+      ]
+    }
+  ],
+  "coding_problems": [
+    {
+      "problem_id": "coding_rrf_fusion",
+      "title": "Multi-Query Reciprocal Rank Fusion (RRF)",
+      "difficulty": "medium",
+      "function_name": "rrf_fuse",
+      "tags": ["rag", "ranking", "python"],
+      "prompt": "Implement `rrf_fuse(ranked_lists: list[list[str]], k: int = 60, top_n: int = 5) -> list[str]`.\nEach inner list contains unique document IDs sorted from best (rank 1) to worst.\nCompute each doc's RRF score as the sum of `1.0 / (k + rank)` across every list where it appears (1-based rank; do NOT add anything for lists where a doc is absent).\nReturn up to `top_n` document IDs sorted by descending RRF score; break exact ties lexicographically by doc_id ascending.",
+      "starter_code": "def rrf_fuse(ranked_lists: list[list[str]], k: int = 60, top_n: int = 5) -> list[str]:\n    # TODO: implement Reciprocal Rank Fusion\n    return []\n",
+      "test_cases": [
+        {
+          "name": "multi_intent_consensus",
+          "args": [[["doc_a", "doc_b", "doc_c"], ["doc_b", "doc_d", "doc_a"]], 60, 3],
+          "expected": ["doc_b", "doc_a", "doc_d"]
+        },
+        {
+          "name": "single_list_preserves_order",
+          "args": [[["p1", "p2", "p3"]], 60, 2],
+          "expected": ["p1", "p2"]
+        },
+        {
+          "name": "empty_inputs_safe",
+          "args": [[[], []], 60, 5],
+          "expected": []
+        },
+        {
+          "name": "deterministic_tie_break",
+          "args": [[["z_doc"], ["a_doc"]], 60, 2],
+          "expected": ["a_doc", "z_doc"]
+        }
+      ]
+    },
+    {
+      "problem_id": "coding_atomic_prune",
+      "title": "Atomic Tool-Turn History Pruner",
+      "difficulty": "medium",
+      "function_name": "prune_atomic_turns",
+      "tags": ["agent_harness", "context", "python"],
+      "prompt": "Implement `prune_atomic_turns(messages: list[dict], max_messages: int) -> list[dict]`.\nKeep the newest suffix of `messages` with total length <= `max_messages`.\nCRITICAL INVARIANT: An `assistant` message with truthy `tool_calls` and all immediately following `role == 'tool'` messages form an indivisible atomic group — you must either keep the entire group or drop the entire group (never leave orphaned `tool` messages).",
+      "starter_code": "def prune_atomic_turns(messages: list[dict], max_messages: int) -> list[dict]:\n    # TODO: prune oldest turns while keeping assistant(tool_calls) + tool* atomic\n    return []\n",
+      "test_cases": [
+        {
+          "name": "drops_whole_tool_group_when_partial_cannot_fit",
+          "args": [
+            [
+              {"role": "user", "content": "u1"},
+              {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+              {"role": "tool", "content": "r1"},
+              {"role": "tool", "content": "r2"},
+              {"role": "assistant", "content": "done"},
+              {"role": "user", "content": "u2"}
+            ],
+            3
+          ],
+          "expected": [
+            {"role": "assistant", "content": "done"},
+            {"role": "user", "content": "u2"}
+          ]
+        },
+        {
+          "name": "keeps_whole_tool_group_when_it_fits",
+          "args": [
+            [
+              {"role": "user", "content": "u1"},
+              {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+              {"role": "tool", "content": "r1"},
+              {"role": "assistant", "content": "done"}
+            ],
+            3
+          ],
+          "expected": [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+            {"role": "tool", "content": "r1"},
+            {"role": "assistant", "content": "done"}
+          ]
+        },
+        {
+          "name": "zero_budget_returns_empty",
+          "args": [[{"role": "user", "content": "u1"}], 0],
+          "expected": []
+        }
+      ]
+    }
+  ]
+}

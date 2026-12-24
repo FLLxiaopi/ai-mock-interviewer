@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-mock-interviewer"
+version = "0.1.0"
+description = "Multi-Agent AI Mock Interview & Evaluation Harness built on py-agent-harness: lazy stdio MCP sandboxing, prompt-injection defense, independent rubric judging, and offline regression evals."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+  { name = "FLLxiaopi" }
+]
+keywords = ["ai-agent", "agent-harness", "evaluation-harness", "mcp", "mock-interview", "asyncio"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "py-agent-harness>=0.1.0",
+]
+
+[project.optional-dependencies]
+server = [
+  "fastapi>=0.115.0",
+  "uvicorn>=0.30.0",
+  "pydantic>=2.0.0",
+  "httpx>=0.27.0",
+]
+dev = [
+  "pytest>=8.0.0",
+  "pytest-asyncio>=0.24.0",
+  "ruff>=0.7.0",
+]
+
+[project.scripts]
+ai-mock-interviewer = "ai_mock_interviewer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ai_mock_interviewer = ["data/*.json"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
