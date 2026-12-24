@@ -1,5 +1,7 @@
 # ai-mock-interviewer
 
+**English | [简体中文](README.zh-CN.md)**
+
 **Multi-Agent AI Technical Interviewer & Evaluation Harness built on [`py-agent-harness`](https://github.com/FLLxiaopi/py-agent-harness).**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
