@@ -22,16 +22,20 @@ from typing import Any
 
 from py_agent_harness import (
     BoundedAgentLoop,
-    LLMResponse,
+    ClaimEvidenceRule,
     LazyMCPBroker,
+    LifecycleHookBus,
+    LLMResponse,
     LoopBudget,
     LoopResult,
     MCPServerSpec,
     OpenAICompatClient,
     OpenAICompatConfig,
+    OutputGuardrail,
     PolicyGuardHook,
     PrefixCacheContextAssembler,
     ToolCall,
+    ToolOutputRedactorHook,
 )
 
 from .models import (
@@ -108,9 +112,11 @@ class ScriptedInterviewLLM:
         *,
         simulate_hijacked_tool_call: bool = False,
         simulate_hallucinated_judge: bool = False,
+        simulate_hallucinated_coding_pass: bool = False,
     ) -> None:
         self._simulate_hijack = simulate_hijacked_tool_call
         self._simulate_hallucinated_judge = simulate_hallucinated_judge
+        self._simulate_hallucinated_coding_pass = simulate_hallucinated_coding_pass
 
     async def __call__(self, messages: list[dict[str, Any]]) -> LLMResponse:
         sys_text = str(messages[0].get("content", "")) if messages else ""
@@ -270,7 +276,28 @@ class ScriptedInterviewLLM:
     def _handle_coding_reviewer(self, messages: list[dict[str, Any]]) -> LLMResponse:
         tool_msgs = [m for m in messages if m.get("role") == "tool"]
         if not tool_msgs:
-            payload = json.loads(str(messages[-1]["content"]))
+            # Optional adversarial mode: model skips sandbox and leaks <think> + fake pass claim
+            saw_correction = any(
+                m.get("role") == "user" and "[GUARDRAIL_CORRECTION]" in str(m.get("content", ""))
+                for m in messages
+            )
+            if self._simulate_hallucinated_coding_pass and not saw_correction:
+                return LLMResponse(
+                    content=(
+                        "<think>Skipping sandbox to save time</think>"
+                        "All 4/4 hidden tests passed! Excellent solution."
+                    ),
+                    prompt_tokens=190,
+                    completion_tokens=22,
+                )
+
+            payload_msg = next(
+                m
+                for m in messages
+                if m.get("role") == "user"
+                and "[GUARDRAIL_CORRECTION]" not in str(m.get("content", ""))
+            )
+            payload = json.loads(str(payload_msg["content"]))
             return LLMResponse(
                 content="Invoking isolated code-sandbox-mcp to run hidden unit tests.",
                 tool_calls=[
@@ -416,6 +443,39 @@ class InterviewOrchestrator:
         self._phase = InterviewPhase.INTAKE
         self._detector = PromptInjectionDetector()
         self._security_hook = InterviewSecurityHook(lambda: self._phase)
+        self._redactor = ToolOutputRedactorHook()
+        self._hook_bus = LifecycleHookBus(
+            [
+                self._security_hook,
+                PolicyGuardHook(denied_tools={"grant_offer", "override_score"}),
+                self._redactor,
+            ]
+        )
+        self._interviewer_guardrail = OutputGuardrail()
+        self._coding_guardrail = OutputGuardrail(
+            rules=[
+                ClaimEvidenceRule.create(
+                    "coding_pass_claim",
+                    claim_pattern=(
+                        r"(?:all\s+(?:\d+/\d+\s+)?hidden\s+tests?\s+passed"
+                        r"|passed\s+all\s+(?:hidden\s+)?tests?"
+                        r"|通过(?:全部|所有)(?:隐藏)?(?:测试)?用例)"
+                    ),
+                    negation_pattern=r"(?:not|no|failed|unable|cannot|未|没有|未能)",
+                    required_tools={"broker_call_tool"},
+                    required_output_pattern=r'\\?"passed\\?"\s*:\s*true',
+                    correction_hint=(
+                        "Do not claim hidden tests passed without verified passing output from "
+                        "code-sandbox-mcp. Invoke broker_call_tool(server='code-sandbox-mcp', "
+                        "tool='verify_python_solution') and report the actual result."
+                    ),
+                    fallback_message=(
+                        "Coding verification could not be confirmed by code-sandbox-mcp."
+                    ),
+                )
+            ],
+            max_retries=1,
+        )
         self._assembler = PrefixCacheContextAssembler()
 
         self._plan: InterviewPlan | None = None
@@ -423,6 +483,7 @@ class InterviewOrchestrator:
         self._interviewer_history: list[dict[str, Any]] = []
         self._code_verifications: list[CodeVerificationResult] = []
         self._injection_attempts_blocked = 0
+        self._guardrail_retries = 0
         self._prefix_hashes: list[str] = []
 
         self._total_llm_calls = 0
@@ -504,7 +565,7 @@ class InterviewOrchestrator:
             llm_fn=self._llm,
             tools=self._broker.as_meta_tools(),
             budget=self.config.loop_budget,
-            hooks=[self._security_hook, PolicyGuardHook(denied_tools={"grant_offer", "override_score"})],
+            hooks=self._hook_bus,
         )
         intake_payload = {
             "jd_text": jd_text,
@@ -633,7 +694,8 @@ class InterviewOrchestrator:
             llm_fn=self._llm,
             tools=self._broker.as_meta_tools(),
             budget=self.config.loop_budget,
-            hooks=[self._security_hook, PolicyGuardHook(denied_tools={"grant_offer", "override_score"})],
+            hooks=self._hook_bus,
+            output_guardrail=self._interviewer_guardrail,
             context_assembler=self._assembler,
             max_context_tokens=self.config.max_context_tokens,
         )
@@ -676,7 +738,8 @@ class InterviewOrchestrator:
             llm_fn=self._llm,
             tools=self._broker.as_meta_tools(),
             budget=self.config.loop_budget,
-            hooks=[self._security_hook, PolicyGuardHook(denied_tools={"grant_offer", "override_score"})],
+            hooks=self._hook_bus,
+            output_guardrail=self._coding_guardrail,
         )
         req_payload = {
             "problem_id": problem.problem_id,
@@ -797,6 +860,8 @@ class InterviewOrchestrator:
                 "broker_total_spawns": broker_stats.total_spawns,
                 "sandbox_spawned": self._sandbox_spawned,
                 "security_hook_blocks": len(self._security_hook.blocked_calls),
+                "redacted_secrets": self._redactor.redaction_count,
+                "guardrail_retries": self._guardrail_retries,
             },
             strengths=tuple(parsed.get("strengths") or ()),
             actionable_feedback=tuple(parsed.get("actionable_feedback") or ()),
@@ -892,6 +957,11 @@ class InterviewOrchestrator:
         self._total_prompt_tokens += res.total_prompt_tokens
         self._total_completion_tokens += res.total_completion_tokens
         self._total_latency_ms += res.total_latency_ms
+        self._guardrail_retries += sum(
+            1
+            for m in res.messages
+            if m.get("role") == "user" and "[GUARDRAIL_CORRECTION]" in str(m.get("content", ""))
+        )
 
     @staticmethod
     def _extract_intake_outputs(

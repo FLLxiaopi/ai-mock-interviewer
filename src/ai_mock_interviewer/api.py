@@ -1,8 +1,10 @@
 """Optional FastAPI + AsyncIO SSE serving layer for ai-mock-interviewer.
 
-Demonstrates:
+Demonstrates py-agent-harness v0.2 serving patterns:
 - Session lifecycle management with clean MCP subprocess reaping on shutdown.
-- SSE streaming with ``generation_id`` fencing and ``request.is_disconnected()`` cancellation.
+- ``TurnDebouncer`` coalescing bursty candidate design replies, deduplicating ``msg_id``
+  retries, cancelling stale in-flight turns, and fencing superseded SSE streams.
+- Cooperative disconnect cancellation via ``request.is_disconnected()``.
 - Isolated coding verification endpoint lazily spawning ``code-sandbox-mcp``.
 
 Run with optional extras installed:
@@ -20,7 +22,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from py_agent_harness import OpenAICompatConfig
+from py_agent_harness import (
+    DebounceConfig,
+    OpenAICompatConfig,
+    TurnBatch,
+    TurnDebouncer,
+    TurnOutcomeStatus,
+)
 
 from .orchestrator import DEFAULT_JD_TEXT, InterviewConfig, InterviewOrchestrator
 
@@ -44,6 +52,7 @@ class CreateInterviewReq(BaseModel):
 class DesignAnswerReq(BaseModel):
     question_index: int = Field(..., ge=0)
     answer_text: str = Field(..., min_length=1, max_length=8000)
+    msg_id: str | None = Field(default=None, max_length=64)
 
 
 class CodeSubmitReq(BaseModel):
@@ -51,21 +60,22 @@ class CodeSubmitReq(BaseModel):
     explanation: str = Field(default="", max_length=2000)
 
 
-class _SessionSlot:
-    def __init__(self, orchestrator: InterviewOrchestrator) -> None:
-        self.orchestrator = orchestrator
-        self.generation = 0
-        self.active_task: asyncio.Task[Any] | None = None
-
-    def next_generation(self, task: asyncio.Task[Any]) -> int:
-        if self.active_task is not None and not self.active_task.done():
-            self.active_task.cancel()
-        self.generation += 1
-        self.active_task = task
-        return self.generation
+_SESSIONS: dict[str, InterviewOrchestrator] = {}
 
 
-_SESSIONS: dict[str, _SessionSlot] = {}
+async def _handle_debounced_design_turn(batch: TurnBatch[tuple[int, str]]) -> str:
+    orch = _SESSIONS.get(batch.session_id)
+    if orch is None:
+        raise RuntimeError(f"Session '{batch.session_id}' closed before debounced execution")
+    question_index = batch.messages[-1].payload[0]
+    merged_answer = "\n".join(msg.payload[1] for msg in batch.messages)
+    return await orch.submit_design_answer(question_index, merged_answer)
+
+
+_DEBOUNCER: TurnDebouncer[tuple[int, str], str] = TurnDebouncer(
+    _handle_debounced_design_turn,
+    config=DebounceConfig(idle_window_s=0.15, max_wait_s=1.0, cancel_in_flight=True),
+)
 
 
 @asynccontextmanager
@@ -73,31 +83,37 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        for slot in list(_SESSIONS.values()):
-            await slot.orchestrator.aclose()
+        await _DEBOUNCER.aclose()
+        for orch in list(_SESSIONS.values()):
+            await orch.aclose()
         _SESSIONS.clear()
 
 
-app = FastAPI(title="ai-mock-interviewer API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="ai-mock-interviewer API", version="0.2.0", lifespan=lifespan)
 
 
 def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _require_slot(session_id: str) -> _SessionSlot:
-    slot = _SESSIONS.get(session_id)
-    if slot is None:
+def _require_orch(session_id: str) -> InterviewOrchestrator:
+    orch = _SESSIONS.get(session_id)
+    if orch is None:
         raise HTTPException(status_code=404, detail=f"Unknown interview session '{session_id}'")
-    return slot
+    return orch
 
 
 @app.get("/healthz")
 async def healthz() -> dict[str, Any]:
+    d_stats = _DEBOUNCER.stats()
     return {
         "status": "ok",
         "active_sessions": len(_SESSIONS),
-        "live_llm_configured": bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL")),
+        "debounced_batches": d_stats.batches_completed,
+        "in_flight_cancelled": d_stats.in_flight_cancelled,
+        "live_llm_configured": bool(
+            os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL")
+        ),
     }
 
 
@@ -111,7 +127,7 @@ async def create_interview(body: CreateInterviewReq) -> dict[str, Any]:
     )
     await orch.__aenter__()
     plan = await orch.start_interview(body.jd_text, role_title=body.role_title)
-    _SESSIONS[session_id] = _SessionSlot(orch)
+    _SESSIONS[session_id] = orch
     return {
         "session_id": session_id,
         "phase": orch.phase.value,
@@ -127,34 +143,66 @@ async def stream_design_turn(
     body: DesignAnswerReq,
     request: Request,
 ) -> StreamingResponse:
-    slot = _require_slot(session_id)
-    task = asyncio.create_task(
-        slot.orchestrator.submit_design_answer(body.question_index, body.answer_text)
+    orch = _require_orch(session_id)
+    handle = await _DEBOUNCER.submit(
+        session_id,
+        (body.question_index, body.answer_text),
+        msg_id=body.msg_id,
     )
-    gen = slot.next_generation(task)
 
     async def _gen() -> AsyncIterator[str]:
-        yield _sse("meta", {"session_id": session_id, "generation_id": gen})
+        yield _sse(
+            "meta",
+            {
+                "session_id": session_id,
+                "generation_id": handle.generation_id,
+                "deduped": handle.deduped,
+            },
+        )
+        wait_task = asyncio.create_task(handle.wait())
         try:
-            while not task.done():
+            while not wait_task.done():
                 if await request.is_disconnected():
-                    task.cancel()
+                    wait_task.cancel()
                     return
                 await asyncio.sleep(0.05)
-            try:
-                reply = await task
-            except asyncio.CancelledError:
-                if slot.generation != gen:
-                    yield _sse("superseded", {"generation_id": gen})
-                    return
-                raise
-            if slot.generation != gen:
-                yield _sse("superseded", {"generation_id": gen})
+
+            outcome = await wait_task
+            if outcome.status == TurnOutcomeStatus.SUPERSEDED:
+                yield _sse(
+                    "superseded",
+                    {
+                        "generation_id": outcome.generation_id,
+                        "superseded_by": outcome.superseded_by_generation,
+                    },
+                )
                 return
-            yield _sse("reply", {"generation_id": gen, "phase": slot.orchestrator.phase.value, "text": reply})
+            if outcome.status == TurnOutcomeStatus.DEDUPED:
+                yield _sse("deduped", {"generation_id": outcome.generation_id})
+                return
+            if outcome.status != TurnOutcomeStatus.COMPLETED:
+                yield _sse(
+                    "error",
+                    {
+                        "generation_id": outcome.generation_id,
+                        "status": outcome.status.value,
+                        "detail": str(outcome.error or "turn did not complete"),
+                    },
+                )
+                return
+            yield _sse(
+                "reply",
+                {
+                    "generation_id": outcome.generation_id,
+                    "batch_size": outcome.batch_size,
+                    "recomputed": outcome.recomputed,
+                    "phase": orch.phase.value,
+                    "text": outcome.result,
+                },
+            )
         except asyncio.CancelledError:
-            if not task.done():
-                task.cancel()
+            if not wait_task.done():
+                wait_task.cancel()
             raise
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
@@ -162,8 +210,8 @@ async def stream_design_turn(
 
 @app.post("/v1/interviews/{session_id}/code")
 async def submit_code(session_id: str, body: CodeSubmitReq) -> dict[str, Any]:
-    slot = _require_slot(session_id)
-    cv, review = await slot.orchestrator.submit_coding_solution(
+    orch = _require_orch(session_id)
+    cv, review = await orch.submit_coding_solution(
         body.code,
         explanation=body.explanation,
     )
@@ -171,10 +219,13 @@ async def submit_code(session_id: str, body: CodeSubmitReq) -> dict[str, Any]:
 
 
 @app.post("/v1/interviews/{session_id}/finalize")
-async def finalize_interview(session_id: str, candidate_label: str = "candidate") -> dict[str, Any]:
-    slot = _require_slot(session_id)
-    report = await slot.orchestrator.finalize_evaluation(candidate_label=candidate_label)
-    await slot.orchestrator.aclose()
+async def finalize_interview(
+    session_id: str,
+    candidate_label: str = "candidate",
+) -> dict[str, Any]:
+    orch = _require_orch(session_id)
+    report = await orch.finalize_evaluation(candidate_label=candidate_label)
+    await orch.aclose()
     _SESSIONS.pop(session_id, None)
     return {
         "recommendation": report.recommendation.value,

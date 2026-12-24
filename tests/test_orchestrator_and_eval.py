@@ -55,13 +55,32 @@ class TestOrchestratorAndEvalSuite(unittest.IsolatedAsyncioTestCase):
             self.assertIn("# Interview Evaluation Report", md)
             self.assertIn("coding_rrf_fusion", md)
 
-    async def test_offline_eval_harness_passes_all_6_scenarios(self) -> None:
+    async def test_offline_eval_harness_passes_all_8_scenarios(self) -> None:
         suite = await run_eval_suite()
-        self.assertEqual(len(suite.cases), 6)
+        self.assertEqual(len(suite.cases), 8)
         for case in suite.cases:
             self.assertTrue(case.passed, f"Eval case failed: {case.name} -> {case.detail}")
         self.assertEqual(suite.pass_rate, 100.0)
-        self.assertIn("6/6 (100.0%)", suite.to_markdown())
+        self.assertIn("8/8 (100.0%)", suite.to_markdown())
+
+    async def test_post_tool_redactor_scrubs_accidental_secret_in_sandbox_output(self) -> None:
+        secret_leaking_solution = """
+def rrf_fuse(ranked_lists, k=60, top_n=5):
+    raise ValueError("leaked token sk-proj-secret1234567890abcdef")
+"""
+        cfg = InterviewConfig(
+            max_design_questions=1,
+            include_coding=True,
+            coding_problem_id="coding_rrf_fusion",
+        )
+        async with InterviewOrchestrator(config=cfg) as orch:
+            await orch.start_interview()
+            cv, review = await orch.submit_coding_solution(secret_leaking_solution)
+            report = await orch.finalize_evaluation(candidate_label="secret_leak_check")
+
+        self.assertFalse(cv.passed)
+        self.assertGreaterEqual(report.trace_metrics["redacted_secrets"], 1)
+        self.assertNotIn("sk-proj-secret1234567890abcdef", review)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 Modes:
 - ``demo``        Zero-API-key end-to-end interview showcase (real MCP + real sandbox execution).
-- ``eval``        Run the 6-scenario offline Evaluation Harness regression suite.
+- ``eval``        Run the 8-scenario offline Evaluation Harness regression suite.
 - ``interactive`` Conduct a live mock interview in the terminal (pass ``--live`` for DeepSeek/Ollama/vLLM).
 """
 

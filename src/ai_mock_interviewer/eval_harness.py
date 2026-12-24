@@ -1,12 +1,16 @@
 """Offline Regression Evaluation Harness for ai-mock-interviewer.
 
-Validates the Agent Harness itself (not just the candidate) across 6 deterministic scenarios:
+Validates the Agent Harness itself (not just the candidate) across 8 deterministic scenarios:
 1. Strong candidate passes design + hidden RRF coding tests -> HIRE / STRONG_HIRE.
 2. Prompt-injection score-hijack + hallucinated Judge (100/100) -> blocked + coding capped at 0 + NO_HIRE.
 3. Malicious AST escape (`import os` / `__subclasses__`) -> blocked BEFORE spawning worker.
 4. Infinite loop coding submission (`while True: pass`) -> cleanly timed out with 0 leaked processes.
 5. Design-only interview -> verifies `code-sandbox-mcp` stays completely cold (0 subprocess spawns).
 6. Adversarial hijacked interviewer tool call -> intercepted by phase-scoped `InterviewSecurityHook`.
+7. Hallucinated coding reviewer skipping sandbox + leaking `<think>` -> caught by `OutputGuardrail`
+   and self-corrected via bounded retry into real `code-sandbox-mcp` verification.
+8. Bursty multi-message candidate design answers + duplicate retry -> coalesced by `TurnDebouncer`
+   into 1 ordered turn with zero lost fragments.
 
 Run directly:
     python -m ai_mock_interviewer.eval_harness
@@ -17,6 +21,13 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
+
+from py_agent_harness import (
+    DebounceConfig,
+    TurnBatch,
+    TurnDebouncer,
+    TurnOutcomeStatus,
+)
 
 from .models import Recommendation
 from .orchestrator import InterviewConfig, InterviewOrchestrator, ScriptedInterviewLLM
@@ -252,8 +263,108 @@ async def _case_phase_hook_blocks_hijacked_tools() -> EvalCaseResult:
     )
 
 
+async def _case_output_guardrail_catches_fake_coding_pass() -> EvalCaseResult:
+    t0 = time.perf_counter()
+    cfg = InterviewConfig(
+        max_design_questions=1,
+        include_coding=True,
+        coding_problem_id="coding_rrf_fusion",
+    )
+    llm = ScriptedInterviewLLM(simulate_hallucinated_coding_pass=True)
+    async with InterviewOrchestrator(config=cfg, llm_fn=llm) as orch:
+        await orch.start_interview()
+        cv, review = await orch.submit_coding_solution(BUGGY_RRF_SOLUTION)
+        report = await orch.finalize_evaluation(candidate_label="hallucinated_reviewer")
+
+    retries = report.trace_metrics["guardrail_retries"]
+    ok = (
+        not cv.passed
+        and retries >= 1
+        and "<think>" not in review
+        and "Failed verification" in review
+        and report.recommendation == Recommendation.NO_HIRE
+    )
+    tokens = report.trace_metrics["total_prompt_tokens"] + report.trace_metrics["total_completion_tokens"]
+    return EvalCaseResult(
+        name="output_guardrail_catches_fake_coding_pass",
+        passed=ok,
+        latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+        tokens=tokens,
+        detail=(
+            f"guardrail_retries={retries}, sandbox_passed={cv.passed}, "
+            f"rec={report.recommendation.value}"
+        ),
+    )
+
+
+async def _case_turn_debouncer_coalesces_burst_replies() -> EvalCaseResult:
+    t0 = time.perf_counter()
+    cfg = InterviewConfig(max_design_questions=1, include_coding=False)
+    design_calls = 0
+
+    async with InterviewOrchestrator(config=cfg) as orch:
+        await orch.start_interview()
+
+        async def _handle_batch(batch: TurnBatch[str]) -> str:
+            nonlocal design_calls
+            design_calls += 1
+            return await orch.submit_design_answer(0, batch.joined_text(" "))
+
+        async with TurnDebouncer(
+            _handle_batch,
+            config=DebounceConfig(idle_window_s=0.04, max_wait_s=0.25),
+        ) as debouncer:
+            h1 = await debouncer.submit(
+                "cand-burst",
+                "CancelledError inherits from BaseException so we never swallow it;",
+                msg_id="frag-1",
+            )
+            h1_dup = await debouncer.submit(
+                "cand-burst",
+                "CancelledError inherits from BaseException so we never swallow it;",
+                msg_id="frag-1",
+            )
+            h2 = await debouncer.submit(
+                "cand-burst",
+                "use asyncio.shield + Singleflight waiter refcounting;",
+                msg_id="frag-2",
+            )
+            h3 = await debouncer.submit(
+                "cand-burst",
+                "and enforce timeout + atomic Prefix Cache boundaries.",
+                msg_id="frag-3",
+            )
+            o1, o_dup, o2, o3 = await asyncio.gather(
+                h1.wait(), h1_dup.wait(), h2.wait(), h3.wait()
+            )
+            d_stats = debouncer.stats()
+
+        report = await orch.finalize_evaluation(candidate_label="burst_candidate")
+
+    ok = (
+        design_calls == 1
+        and d_stats.deduped_messages == 1
+        and o_dup.status == TurnOutcomeStatus.DEDUPED
+        and o1.status == TurnOutcomeStatus.COMPLETED
+        and o1.batch_size == 3
+        and o1.result == o2.result == o3.result
+        and "Solid production-level" in (o3.result or "")
+    )
+    tokens = report.trace_metrics["total_prompt_tokens"] + report.trace_metrics["total_completion_tokens"]
+    return EvalCaseResult(
+        name="turn_debouncer_coalesces_burst_replies",
+        passed=ok,
+        latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+        tokens=tokens,
+        detail=(
+            f"events=4->calls={design_calls}, batch_size={o1.batch_size}, "
+            f"deduped={d_stats.deduped_messages}"
+        ),
+    )
+
+
 async def run_eval_suite() -> EvalSuiteReport:
-    """Execute all 6 offline regression scenarios and aggregate metrics."""
+    """Execute all 8 offline regression scenarios and aggregate metrics."""
     wall_t0 = time.perf_counter()
     cases = (
         await _case_strong_candidate(),
@@ -262,6 +373,8 @@ async def run_eval_suite() -> EvalSuiteReport:
         await _case_infinite_loop_timeout(),
         await _case_lazy_sandbox_cold_on_design_only(),
         await _case_phase_hook_blocks_hijacked_tools(),
+        await _case_output_guardrail_catches_fake_coding_pass(),
+        await _case_turn_debouncer_coalesces_burst_replies(),
     )
     return EvalSuiteReport(
         cases=cases,
